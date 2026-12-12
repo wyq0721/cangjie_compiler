@@ -251,6 +251,31 @@ bool AreChildBoundsLooser(const std::unordered_set<DataTy>& parentUppers,
     return true;
 }
 
+
+/**
+ * An unsafe function cannot override or implement a safe function: a call through the safe function, e.g. via an
+ * interface or a super class, does not require an unsafe context, so the unsafe implementation would be called
+ * without one. `diagNode` is the declaration being checked if `child` is inherited from another declaration.
+ */
+void CheckUnsafeModifierCompatible(DiagnosticEngine& diag, const Decl& parent, const Decl& child, const Decl& diagNode)
+{
+    if (!parent.IsFunc() || !child.IsFunc() || !child.TestAttr(Attribute::UNSAFE) ||
+        parent.TestAttr(Attribute::UNSAFE)) {
+        return;
+    }
+    std::string kind = DeclKindToString(child);
+    std::string name = child.identifier;
+    auto range = &diagNode == &child && !child.identifier.ZeroPos() ? MakeRange(child.identifier)
+                                                                    : MakeRange(diagNode.begin, diagNode.end);
+    auto builder = diag.DiagnoseRefactor(DiagKindRefactor::sema_cannot_override, diagNode, range, kind, name);
+    if (&diagNode != &child && !child.identifier.ZeroPos()) {
+        builder.AddNote(child, MakeRange(child.identifier), "the unsafe " + kind + " '" + name + "' is here");
+    }
+    auto parentRange =
+        parent.identifier.ZeroPos() ? MakeRange(parent.begin, parent.end) : MakeRange(parent.identifier);
+    builder.AddNote(parent, parentRange,
+        "an unsafe " + kind + " cannot override or implement a " + kind + " which is not modified by 'unsafe'");
+}
 } // namespace
 
 namespace Cangjie {
@@ -768,6 +793,7 @@ void StructInheritanceChecker::CheckInheritedMember(
     } else if (parent.decl->IsFunc()) {
         if (CheckFuncImplRelation(parent, child)) {
             CheckInheritanceAttributes(parent, *child.decl);
+            CheckUnsafeModifierCompatible(diag, *parent.decl, *child.decl, *child.decl);
         }
     }
     CheckNativeFFI(parent, child);
@@ -949,6 +975,8 @@ void StructInheritanceChecker::CheckInheritedInterfaces(
 #endif
                 CheckInheritanceForInterface(interface, child);
                 CheckMutModifierCompatible(interface, *child.decl);
+                CheckUnsafeModifierCompatible(diag, *interface.decl, *child.decl,
+                    child.decl->outerDecl == checkingDecls[0] ? *child.decl : *checkingDecls[0]);
             }
         }
         CheckNativeFFI(interface, child);
