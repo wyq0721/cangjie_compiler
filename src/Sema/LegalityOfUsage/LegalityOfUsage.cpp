@@ -22,6 +22,25 @@ namespace Cangjie {
 using namespace AST;
 
 namespace {
+void CollectDefaultCaptures(FuncBody& fb, const std::function<VisitAction(Ptr<const Node>)>& visitor)
+{
+    // The default values of parameters are evaluated whenever the function is called without the arguments,
+    // so the function captures what its default values capture, e.g. `func h(a!: Int64 = { => v += 1; v }())`.
+    for (auto& paramList : fb.paramLists) {
+        if (!paramList) {
+            continue;
+        }
+        for (auto& param : paramList->params) {
+            if (fb.captureKind == CaptureKind::TRANSITIVE_CAPTURE) {
+                return;
+            }
+            if (param && param->assignment) {
+                Walker(param->assignment.get(), visitor).Walk();
+            }
+        }
+    }
+}
+
 void SetFuncBodyCaptureKind(FuncBody& fb)
 {
     if (!fb.body) {
@@ -69,6 +88,7 @@ void SetFuncBodyCaptureKind(FuncBody& fb)
     };
     Walker walker(fb.body.get(), visitor);
     walker.Walk();
+    CollectDefaultCaptures(fb, visitor);
 }
 } // namespace
 
