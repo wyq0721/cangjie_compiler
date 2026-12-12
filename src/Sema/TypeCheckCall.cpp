@@ -3565,6 +3565,15 @@ bool TypeChecker::TypeCheckerImpl::CheckNonNormalCall(ASTContext& ctx, ModalTy t
                 res = false;
             }
         }
+        // 'inout' can only be used in a CFunc call, the same as calling a function declaration directly.
+        if (!funcTy->IsCFunc()) {
+            for (auto& fa : ce.args) {
+                if (fa->withInout) {
+                    diag.DiagnoseRefactor(DiagKindRefactor::sema_inout_can_only_used_in_cfunc_calling, *fa);
+                    res = false;
+                }
+            }
+        }
         // VArray must modify by 'inout' in CFunc lambda call.
         if (funcTy->IsCFunc()) {
             auto fa = std::find_if(
