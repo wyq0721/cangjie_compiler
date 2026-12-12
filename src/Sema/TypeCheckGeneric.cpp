@@ -120,11 +120,16 @@ inline std::unordered_map<DataTy, size_t> GetTyArgsIndexMap(const std::vector<Da
 bool TypeChecker::TypeCheckerImpl::CheckInstTyWithUpperbound(
     const ASTContext& ctx, TypeSubst& typeMapping, const NameReferenceExpr& expr)
 {
+    return CheckInstTyWithUpperbound(ctx, typeMapping, expr.instTys, expr.GetTypeArgs(), expr);
+}
+
+bool TypeChecker::TypeCheckerImpl::CheckInstTyWithUpperbound(const ASTContext& ctx, TypeSubst& typeMapping,
+    const std::vector<Ptr<Ty>>& instTys, const std::vector<Ptr<Type>>& typeArgs, const Node& node)
+{
     if (typeMapping.empty()) {
         return true; // Errors must be reported before.
     }
-    std::unordered_map<DataTy, size_t> indexMap = GetTyArgsIndexMap(expr.instTys);
-    auto typeArgs = expr.GetTypeArgs();
+    std::unordered_map<DataTy, size_t> indexMap = GetTyArgsIndexMap(instTys);
     // If generic parameter is instantiated by a type that has unimplemented static function, including static funcion
     // in interface and abstract class.
     for (auto& it : typeMapping) {
@@ -161,7 +166,7 @@ bool TypeChecker::TypeCheckerImpl::CheckInstTyWithUpperbound(
         if (isInstByInterface || isInstByNothing) {
             std::string typeString =
                 isInstByNothing ? "'Nothing'" : "interface or abstract class '" + it.second->String() + "'";
-            auto builder = diag.Diagnose(typeArgs.empty() ? StaticCast<Node>(expr) : *typeArgs[indexMap[it.second]],
+            auto builder = diag.Diagnose(typeArgs.empty() ? node : *typeArgs[indexMap[it.second]],
                 DiagKind::sema_cannot_instantiated_by_incomplete_type, gTy->String(), typeString);
             if (isInstByNothing) {
                 builder.AddNote("'Nothing' type has no members");
@@ -188,6 +193,37 @@ bool TypeChecker::TypeCheckerImpl::CheckInstTypeCompleteness(const ASTContext& c
     for (auto extend : extends) {
         TypeSubst extendMapping = GenerateTypeMapping(*extend, expr.instTys);
         if (!CheckInstTyWithUpperbound(ctx, extendMapping, expr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Check the type arguments of a type which is not a name reference, e.g. `C<I>` in `class D <: C<I>`.
+// This checking method is performed after sema type completed.
+bool TypeChecker::TypeCheckerImpl::CheckInstTypeCompleteness(const ASTContext& ctx, const RefType& type)
+{
+    auto genericDecl = type.ref.target;
+    if (!genericDecl || genericDecl->astKind == ASTKind::TYPE_ALIAS_DECL || type.typeArguments.empty()) {
+        return true; // Errors must be reported before, type alias is checked where it is declared.
+    }
+    std::vector<Ptr<Ty>> instTys;
+    std::vector<Ptr<Type>> typeArgs;
+    for (auto& typeArg : type.typeArguments) {
+        if (!typeArg || !Ty::IsTyCorrect(typeArg->DataTy())) {
+            return true; // Errors must be reported before.
+        }
+        instTys.emplace_back(typeArg->DataTy());
+        typeArgs.emplace_back(typeArg.get());
+    }
+    TypeSubst typeMapping = GenerateTypeMapping(*genericDecl, instTys);
+    if (!CheckInstTyWithUpperbound(ctx, typeMapping, instTys, typeArgs, type)) {
+        return false;
+    }
+    auto extends = typeManager.GetAllExtendsByTy(*genericDecl->GetTy());
+    for (auto extend : extends) {
+        TypeSubst extendMapping = GenerateTypeMapping(*extend, instTys);
+        if (!CheckInstTyWithUpperbound(ctx, extendMapping, instTys, typeArgs, type)) {
             return false;
         }
     }

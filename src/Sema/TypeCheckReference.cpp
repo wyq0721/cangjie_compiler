@@ -916,6 +916,16 @@ void TypeChecker::TypeCheckerImpl::CheckLegalityOfReference(ASTContext& ctx, Nod
     CheckLegalityOfReference(id, ctx, node);
 }
 
+void TypeChecker::TypeCheckerImpl::CheckInheritedTypeArgs(const ASTContext& ctx, const InheritableDecl& decl)
+{
+    // Inherited types such as C<I> in class D <: C<I> are not name references.
+    for (auto& inheritedType : decl.inheritedTypes) {
+        if (auto rt = DynamicCast<RefType>(inheritedType.get())) {
+            CheckInstTypeCompleteness(ctx, *rt);
+        }
+    }
+}
+
 void TypeChecker::TypeCheckerImpl::CheckLegalityOfReference(unsigned id, ASTContext& ctx, Node& node)
 {
     std::function<VisitAction(Ptr<Node>)> postVisit = [this, &ctx](Ptr<Node> node) -> VisitAction {
@@ -957,6 +967,8 @@ void TypeChecker::TypeCheckerImpl::CheckLegalityOfReference(unsigned id, ASTCont
             CheckMutationInStruct(ctx, *fa->expr);
         } else if (auto fd = DynamicCast<FuncDecl>(node); fd && IsInstanceConstructor(*fd)) {
             CheckMemberAccessInCtorParamOrCtorArg(ctx, *fd);
+        } else if (auto inheritable = DynamicCast<InheritableDecl>(node); inheritable) {
+            CheckInheritedTypeArgs(ctx, *inheritable);
         }
         return VisitAction::WALK_CHILDREN;
     };
