@@ -381,6 +381,12 @@ Ptr<ClassDecl> TestManager::GenerateMockClassIfNeededAndGet(const CallExpr& call
 
     auto declToMock =
         RawStaticCast<ClassLikeDecl*>(Ty::GetDeclOfTy(DynamicCast<const ClassLikeTy*>(typeArgument.get())));
+    // The subtypes of a sealed class or interface are known in its package, e.g. a match over them is exhaustive
+    // without checking the type of the last case. A generated mock class would be an unknown subtype.
+    if (declToMock->TestAttr(Attribute::SEALED)) {
+        diag.DiagnoseRefactor(DiagKindRefactor::sema_mock_sealed_unsupported, callExpr);
+        return nullptr;
+    }
     if (MockSupportManager::DoesClassLikeSupportMocking(*declToMock)) {
         auto [classDecl, generated] = mockManager->GenerateMockClassIfNeededAndGet(
             *declToMock, pkg, MockManager::GetMockKind(callExpr));
