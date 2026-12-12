@@ -10,6 +10,7 @@
  * This file implements initialization checking for global variables.
  */
 
+#include "OverrideFunctionResolver.h"
 #include "TypeCheckerImpl.h"
 
 #include <map>
@@ -245,6 +246,7 @@ public:
     explicit GlobalVarChecker(DiagnosticEngine& d) : diag(d)
     {
     }
+    void CollectOverridingMembers(const Package& package, TypeManager& typeManager);
     void DoCollect(const Package& package);
     void DoCheck(const Package& package);
 
@@ -262,6 +264,12 @@ private:
     std::vector<Ptr<VarDecl>> GetDefaultInitVariables(Decl& outerDecl) const;
     template <ASTKind Kind> std::vector<Ptr<VarDecl>> GetDefaultInitVariablesInStruct(Decl& structDecl) const;
     void CollectInRefExpr(const AST::RefExpr& re);
+    VisitAction CollectFunction(const FuncDecl& fd, std::queue<Ptr<const Node>>& worklist);
+    void CollectInitializer(const Node& node, std::queue<Ptr<const Node>>& worklist);
+    void CollectDispatchTargets(Ptr<const Node> node, std::queue<Ptr<const Node>>& worklist) const;
+    void MatchOverrides(Decl& base, const std::vector<Ptr<Decl>>& members, OverrideFunctionResolver& resolver);
+    void CollectOverrides(InheritableDecl& type, OverrideFunctionResolver& resolver);
+    void CollectOverridingImpls(const Expr& expr, std::queue<Ptr<const Node>>& worklist, bool compound = false) const;
     void CollectInMemberAccessExpr(const MemberAccess& ma);
     bool CheckInSameFile() const;
     bool CheckVarUsageForDefNode(const DefNode& defNode) const;
@@ -274,6 +282,8 @@ private:
     DefUseGraph graph;
     Ptr<DefNode> currentNode{nullptr};
     int visitOrder = 0;
+    // Members of the package that may override or implement a member of a super type.
+    std::unordered_map<Ptr<const Decl>, std::vector<Ptr<Decl>>> overridingMembers;
 };
 
 void GlobalVarChecker::DoCollect(const Package& package)
@@ -426,24 +436,10 @@ void GlobalVarChecker::CollectVarUsageBFSImpl(const Node& node, std::queue<Ptr<c
             Walker(expr->desugarExpr.get(), visitor).Walk();
             return VisitAction::SKIP_CHILDREN;
         }
+        CollectDispatchTargets(n, worklist);
         switch (n->astKind) {
-            case ASTKind::FUNC_DECL: {
-                const auto& fd = StaticCast<const FuncDecl&>(*n);
-                if (CanBeIgnored(fd)) {
-                    return VisitAction::SKIP_CHILDREN;
-                } else if (!fd.outerDecl || !IsInstanceConstructor(fd)) {
-                    return VisitAction::WALK_CHILDREN;
-                }
-                // If the function is a constructor, we add member variables with
-                // default initializations into the worklist because
-                // initializers will not be inlined into the constructor (in the AST).
-                // For the example code: `var g = 3; def-class A { let a = g; init(){} } `
-                // When the function is `init`, we should add `a = g` into the worklist as well.
-                for (auto varDecl : GetDefaultInitVariables(*fd.outerDecl)) {
-                    worklist.push(varDecl);
-                }
-                return VisitAction::WALK_CHILDREN;
-            }
+            case ASTKind::FUNC_DECL:
+                return CollectFunction(StaticCast<const FuncDecl&>(*n), worklist);
             // Since a lambda expression may capture a global/static variable but not called immediately,
             // there is no need to analyze the lambda expr.
             // E.g., if a lambda expr is assigned: `a = { global_x }`,
@@ -451,18 +447,9 @@ void GlobalVarChecker::CollectVarUsageBFSImpl(const Node& node, std::queue<Ptr<c
             // However, this pattern can only be guranteed for VarDecl and AssignExpr.
             // If a lambda is passed as an argument, it's hard to analyze whether it is called or not,
             // so we treat lambda exprs (as arguments) called conservatively.
-            case ASTKind::VAR_DECL: {
-                const auto& varDecl = StaticCast<const VarDecl&>(*n);
-                if (varDecl.initializer && varDecl.initializer->astKind != ASTKind::LAMBDA_EXPR) {
-                    worklist.push(varDecl.initializer.get());
-                }
-                return VisitAction::SKIP_CHILDREN;
-            }
+            case ASTKind::VAR_DECL:
             case ASTKind::VAR_WITH_PATTERN_DECL: {
-                const auto& vpd = StaticCast<const VarWithPatternDecl&>(*n);
-                if (vpd.initializer) {
-                    worklist.emplace(vpd.initializer.get());
-                }
+                CollectInitializer(*n, worklist);
                 return VisitAction::SKIP_CHILDREN;
             }
             case ASTKind::ASSIGN_EXPR: {
@@ -499,6 +486,127 @@ void GlobalVarChecker::CollectVarUsageBFSImpl(const Node& node, std::queue<Ptr<c
     };
     ConstWalker walker(&node, visitor);
     walker.Walk();
+}
+
+/**
+ * A call to an interface function, an open or abstract function, or a static function of an interface via a generic
+ * type (`T.f()`) is dispatched dynamically, so the function that is actually executed may be any member overriding or
+ * implementing it. Collect all such members in the package conservatively.
+ */
+void GlobalVarChecker::CollectOverridingMembers(const Package& package, TypeManager& typeManager)
+{
+    OverrideFunctionResolver resolver(typeManager);
+    for (auto& file : package.files) {
+        if (!file) {
+            continue;
+        }
+        for (auto& decl : file->decls) {
+            if (auto type = DynamicCast<InheritableDecl*>(decl.get())) {
+                CollectOverrides(*type, resolver);
+            }
+        }
+    }
+}
+
+void GlobalVarChecker::CollectOverrides(InheritableDecl& type, OverrideFunctionResolver& resolver)
+{
+    auto members = type.GetMemberDeclPtrs();
+    for (auto member : members) {
+        if (auto nested = DynamicCast<InheritableDecl*>(member)) {
+            CollectOverrides(*nested, resolver);
+        }
+    }
+    for (auto super : type.GetAllSuperDecls()) {
+        if (super == &type) {
+            continue;
+        }
+        for (auto base : super->GetMemberDeclPtrs()) {
+            if (!base->IsFuncOrProp() || base->TestAttr(Attribute::PRIVATE) || !IsVirtualMember(*base)) {
+                continue;
+            }
+            MatchOverrides(*base, members, resolver);
+        }
+    }
+}
+
+void GlobalVarChecker::CollectInitializer(const Node& node, std::queue<Ptr<const Node>>& worklist)
+{
+    if (auto var = DynamicCast<const VarDecl*>(&node)) {
+        if (var->initializer && var->initializer->astKind != ASTKind::LAMBDA_EXPR) {
+            worklist.push(var->initializer.get());
+        }
+    } else {
+        const auto& pattern = StaticCast<const VarWithPatternDecl&>(node);
+        if (pattern.initializer) {
+            worklist.push(pattern.initializer.get());
+        }
+    }
+}
+
+VisitAction GlobalVarChecker::CollectFunction(const FuncDecl& fd,
+    std::queue<Ptr<const Node>>& worklist)
+{
+    if (CanBeIgnored(fd)) {
+        return VisitAction::SKIP_CHILDREN;
+    } else if (!fd.outerDecl || !IsInstanceConstructor(fd)) {
+        return VisitAction::WALK_CHILDREN;
+    }
+    // If the function is a constructor, we add member variables with
+    // default initializations into the worklist because
+    // initializers will not be inlined into the constructor (in the AST).
+    // For the example code: `var g = 3; def-class A { let a = g; init(){} } `
+    // When the function is `init`, we should add `a = g` into the worklist as well.
+    for (auto varDecl : GetDefaultInitVariables(*fd.outerDecl)) {
+        worklist.push(varDecl);
+    }
+    return VisitAction::WALK_CHILDREN;
+}
+
+void GlobalVarChecker::CollectDispatchTargets(Ptr<const Node> node, std::queue<Ptr<const Node>>& worklist) const
+{
+    if (auto ae = DynamicCast<const AssignExpr*>(node); ae && ae->leftValue) {
+        CollectOverridingImpls(*ae->leftValue, worklist, ae->isCompound);
+    } else if (auto ref = DynamicCast<const NameReferenceExpr*>(node)) {
+        CollectOverridingImpls(*ref, worklist);
+    }
+}
+
+void GlobalVarChecker::MatchOverrides(
+    Decl& base, const std::vector<Ptr<Decl>>& members, OverrideFunctionResolver& resolver)
+{
+    for (auto member : members) {
+        if (member->astKind != base.astKind || member->identifier != base.identifier ||
+            member->TestAttr(Attribute::PRIVATE) ||
+            member->TestAttr(Attribute::STATIC) != base.TestAttr(Attribute::STATIC)) {
+            continue;
+        }
+        // Properties cannot be overloaded. For functions compare instantiated signatures.
+        if (base.astKind == ASTKind::PROP_DECL ||
+            resolver.IsImplementationFunc(*StaticCast<FuncDecl*>(member), StaticCast<FuncDecl&>(base))) {
+            overridingMembers[&base].emplace_back(member);
+        }
+    }
+}
+
+void GlobalVarChecker::CollectOverridingImpls(
+    const Expr& expr, std::queue<Ptr<const Node>>& worklist, bool compound) const
+{
+    auto target = expr.GetTarget();
+    auto iter = overridingMembers.find(target);
+    if (iter == overridingMembers.cend()) {
+        return;
+    }
+    for (auto member : iter->second) {
+        auto used = GetUsedMemberDecl(*member, !expr.TestAttr(Attribute::LEFT_VALUE));
+        if (used && used->astKind == ASTKind::FUNC_DECL) {
+            worklist.push(used);
+        }
+        if (compound && member->astKind == ASTKind::PROP_DECL) {
+            if (auto getter = GetUsedMemberDecl(*member, true)) {
+                worklist.push(getter);
+            }
+        }
+    }
 }
 
 void GlobalVarChecker::CollectInRefExpr(const RefExpr& re)
@@ -672,6 +780,7 @@ void GlobalVarChecker::DoCheck(const Package& package)
 void TypeChecker::TypeCheckerImpl::CheckGlobalVarInitialization([[maybe_unused]]ASTContext& ctx, const Package& package)
 {
     GlobalVarChecker checker(diag);
+    checker.CollectOverridingMembers(package, typeManager);
     checker.DoCollect(package);
     checker.DoCheck(package);
 }
