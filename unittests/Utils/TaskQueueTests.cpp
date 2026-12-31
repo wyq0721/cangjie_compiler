@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -107,3 +108,44 @@ TEST(TaskQueueTest, HigherPriorityTaskRunsFirst)
     EXPECT_EQ(order.front(), 3);
     EXPECT_EQ(order.back(), 0);
 }
+
+#ifndef CANGJIE_ENABLE_GCOV
+TEST(TaskQueueTest, WaitingRethrowsTheExceptionOfADiscardedTask)
+{
+    for (bool inBackground : {false, true}) {
+        TaskQueue queue(2);
+        std::atomic<int> executed{0};
+        for (int i = 0; i < 4; ++i) {
+            (void)queue.AddTask<void>([&executed, i]() {
+                if (i == 1) {
+                    throw std::runtime_error("task failed");
+                }
+                ++executed;
+            });
+        }
+        auto wait = [&queue, inBackground]() {
+            if (inBackground) {
+                queue.RunInBackground();
+                queue.WaitForAllTasksCompleted();
+            } else {
+                queue.RunAndWaitForAllTasksCompleted();
+            }
+        };
+        EXPECT_THROW(wait(), std::runtime_error);
+        // The other tasks still run to the end, and the exception is reported only once.
+        EXPECT_EQ(executed.load(), 3);
+        EXPECT_NO_THROW(queue.WaitForAllTasksCompleted());
+    }
+}
+
+TEST(TaskQueueTest, WaitingRethrowsTheFirstException)
+{
+    // A single worker makes the ordering deterministic.
+    TaskQueue queue(1);
+    auto first = queue.AddTask<int>([]() -> int { throw std::out_of_range("first"); }, 1U);
+    (void)queue.AddTask<void>([]() { throw std::runtime_error("second"); }, 0U);
+    EXPECT_THROW(queue.RunAndWaitForAllTasksCompleted(), std::out_of_range);
+    // The result still carries the exception of its own task.
+    EXPECT_THROW((void)first.get(), std::out_of_range);
+}
+#endif

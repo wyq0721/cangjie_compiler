@@ -13,11 +13,13 @@
 #ifndef CANGJIE_UTILS_TASKQUEUE_H
 #define CANGJIE_UTILS_TASKQUEUE_H
 
+#include <exception>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 #include "cangjie/Utils/CheckUtils.h"
 
 namespace Cangjie::Utils {
@@ -79,11 +81,24 @@ public:
      * @param fn Function to be executed by the task.
      * @param priority Priority of the task.
      * @return A place where stores the result of the task.
+     * If the task throws, waiting for the queue rethrows the exception, even when the result is discarded.
      */
     template <typename TRes> TaskResult<TRes> AddTask(const std::function<TRes()>& fn, uint64_t priority = 0U)
     {
         CJC_ASSERT(!isStarted && "Do not add new tasks while executing.");
+#ifndef CANGJIE_ENABLE_GCOV
+        auto task = std::make_shared<std::packaged_task<TRes()>>([this, fn]() -> TRes {
+            try {
+                return fn();
+            } catch (...) {
+                RecordException(std::current_exception());
+                throw;
+            }
+        });
+#else
+        // Exceptions are disabled in coverage builds.
         auto task = std::make_shared<std::packaged_task<TRes()>>(fn);
+#endif
         TaskResult<TRes> res = task->get_future();
         tasks.emplace([task]() mutable { (*task)(); }, priority);
         return res;
@@ -102,7 +117,7 @@ public:
     }
 
     /**
-     * Waiting for all threads to complete the tasks.
+     * Waiting for all threads to complete the tasks. Then rethrow the first exception thrown by a task, if any.
      */
     void WaitForAllTasksCompleted()
     {
@@ -112,12 +127,15 @@ public:
             }
         }
         threads.clear();
+        if (firstException) {
+            std::rethrow_exception(std::exchange(firstException, nullptr));
+        }
     }
 
     /**
      * Create threads to start asynchronously executing tasks in the queue and
      * waiting for all threads to complete the tasks.
-     * Note: it will block the main thread.
+     * Note: it will block the main thread, and rethrow the first exception thrown by a task, if any.
      */
     void RunAndWaitForAllTasksCompleted()
     {
@@ -154,8 +172,17 @@ private:
         }
     }
 
+    void RecordException(std::exception_ptr exception)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!firstException) {
+            firstException = std::move(exception);
+        }
+    }
+
     std::priority_queue<Task> tasks;
     std::mutex mutex;
+    std::exception_ptr firstException;
     size_t threadsNum;
     std::vector<std::thread> threads;
     bool isStarted = false;
