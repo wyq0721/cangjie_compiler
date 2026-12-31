@@ -884,12 +884,10 @@ size_t GetFileSize(const std::string& filePath)
 inline bool AddFileIfNeeded(const std::string& fileName, std::vector<std::string>& allFiles, bool shouldSkipTestFiles,
     bool shouldSkipRegularFiles)
 {
-    auto findTestSuffix = fileName.rfind(TEST_FILE_NAME);
-    // Not compile test, and file is ending with '_test.cj'.
-    if (shouldSkipTestFiles && findTestSuffix != std::string::npos &&
-        fileName.size() - findTestSuffix == TEST_FILE_NAME.size()) {
-        return false;
-    } else if (shouldSkipRegularFiles && findTestSuffix == std::string::npos) {
+    // Only the ending counts: 'a_test.cj_b.cj' is a regular file.
+    const bool isTestFile = fileName.size() >= TEST_FILE_NAME.size() &&
+        fileName.compare(fileName.size() - TEST_FILE_NAME.size(), TEST_FILE_NAME.size(), TEST_FILE_NAME) == 0;
+    if (isTestFile ? shouldSkipTestFiles : shouldSkipRegularFiles) {
         return false;
     }
     allFiles.emplace_back(fileName);

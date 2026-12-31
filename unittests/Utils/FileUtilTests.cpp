@@ -4,6 +4,7 @@
 //
 // See https://cangjie-lang.cn/pages/LICENSE for license information.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -416,6 +417,25 @@ TEST(FileUtilExtraTest, DirectoryListingIsEmptyForUnreadablePaths)
     auto directories = GetDirectories(dir.Path());
     ASSERT_EQ(directories.size(), 1U);
     EXPECT_EQ(directories.front().name, "sub");
+}
+
+TEST(FileUtilExtraTest, OnlyFilesEndingWithTestSuffixAreTestFiles)
+{
+    TempDir dir("cj_fileutil_test_suffix");
+    for (const char* name : {"a.cj", "a_test.cj", "_test.cj", "b_test.cj_helper.cj", "c_test.cj_d_test.cj"}) {
+        WriteRaw(JoinPath(dir.Path(), name), "");
+    }
+    auto list = [&dir](bool skipTest, bool skipRegular) {
+        auto files = GetAllFilesUnderCurrentPath(dir.Path(), "cj", skipTest, skipRegular);
+        std::sort(files.begin(), files.end());
+        return files;
+    };
+    const std::vector<std::string> regular{"a.cj", "b_test.cj_helper.cj"};
+    const std::vector<std::string> test{"_test.cj", "a_test.cj", "c_test.cj_d_test.cj"};
+    EXPECT_EQ(list(true, false), regular);
+    EXPECT_EQ(list(false, true), test);
+    EXPECT_EQ(list(false, false).size(), regular.size() + test.size());
+    EXPECT_TRUE(list(true, true).empty());
 }
 
 TEST(FileUtilExtraTest, CreateDirsRejectsOverlongPathsAndNames)
