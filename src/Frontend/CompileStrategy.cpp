@@ -194,16 +194,19 @@ public:
 
     void CheckPackageConsistency(Package& package) const
     {
-        if (package.files.empty() || !package.files[0]->package) {
+        if (package.files.empty()) {
             return;
         }
+        // A file without a package declaration belongs to the common package 'default'.
+        auto isMacroFile = [](const File& file) { return file.package && file.package->hasMacro; };
+        const bool isMacroPackage = isMacroFile(*package.files[0]);
         for (const auto& file : package.files) {
-            if (file->package && package.files[0]->package->hasMacro != file->package->hasMacro) {
+            if (isMacroFile(*file) != isMacroPackage) {
                 (void)s.ci->diag.DiagnoseRefactor(DiagKindRefactor::package_name_inconsistent_with_macro, file->begin);
                 return;
             }
         }
-        package.isMacroPackage = package.files[0]->package->hasMacro;
+        package.isMacroPackage = isMacroPackage;
     }
 
     /**

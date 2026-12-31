@@ -70,6 +70,48 @@ TEST_F(CompilerInstanceTest, FullCompile)
     EXPECT_EQ(ctx->curPackage, pkg);
 }
 
+TEST_F(CompilerInstanceTest, MacroAndCommonFilesAreNotMixedInOnePackage)
+{
+    const std::string macroFile = "macro package default\n";
+    const std::string commonFile = "package default\n";
+    const std::string noDeclFile = "func f() {}\n";
+    struct Case {
+        std::string first;
+        std::string second;
+        bool isConsistent;
+        bool isMacroPackage;
+    };
+    const std::vector<Case> cases{
+        {macroFile, commonFile, false, false},
+        {commonFile, macroFile, false, false},
+        {macroFile, noDeclFile, false, false},
+        {noDeclFile, macroFile, false, false},
+        // An empty file has no package declaration either.
+        {macroFile, "", false, false},
+        {"", macroFile, false, false},
+        {macroFile, macroFile, true, true},
+        {commonFile, noDeclFile, true, false},
+        {noDeclFile, noDeclFile, true, false},
+    };
+    for (size_t jobs : {1U, 4U}) {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            SCOPED_TRACE("jobs " + std::to_string(jobs) + ", case " + std::to_string(i));
+            DiagnosticEngine caseDiag;
+            invocation.globalOptions.jobs = jobs;
+            auto instance = std::make_unique<DefaultCompilerInstance>(invocation, caseDiag);
+            instance->compileOnePackageFromSrcFiles = true;
+            instance->loadSrcFilesFromCache = true;
+            using State = CompilerInstance::SrcCodeChangeState;
+            instance->bufferCache.emplace("a.cj", CompilerInstance::SrcCodeCacheInfo(State::ADDED, cases[i].first));
+            instance->bufferCache.emplace("b.cj", CompilerInstance::SrcCodeCacheInfo(State::ADDED, cases[i].second));
+            (void)instance->PerformParse();
+            EXPECT_EQ(caseDiag.GetErrorCount(), cases[i].isConsistent ? 0U : 1U);
+            ASSERT_EQ(instance->GetSourcePackages().size(), 1U);
+            EXPECT_EQ(instance->GetSourcePackages()[0]->isMacroPackage, cases[i].isMacroPackage);
+        }
+    }
+}
+
 TEST_F(CompilerInstanceTest, GetAllVisibleExtendMembers01)
 {
     std::unique_ptr<DefaultCompilerInstance> instance = std::make_unique<DefaultCompilerInstance>(invocation, diag);
